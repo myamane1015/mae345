@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Datasets and caches (GBs - not for git)
+FinalProject/il_dataset/
+FinalProject/il_dataset.zip
+FinalProject/imitation_data/
+FinalProject/cache_il/
+FinalProject/cache/
+cache/
+
+# Flight debug recordings
+FinalProject/flight_logs/
+FinalProject/pole_test_*.png
+
+# Training outputs: ignore all checkpoints/logs EXCEPT the flight model
+FinalProject/my_policy.pt
+FinalProject/*.history.json
+FinalProject/policy_frozen_dinov2.pt
+FinalProject/train_run.log
+FinalProject/results/*
+!FinalProject/results/policy_ft_resnet18.pt
+!FinalProject/results/policy_ft_resnet18.history.json
