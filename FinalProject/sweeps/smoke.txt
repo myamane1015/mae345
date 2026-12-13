@@ -1,0 +1,4 @@
+# Pipeline smoke test: tiny runs, exercises submit -> train -> collect -> fetch.
+r18_s0        --epochs 2 --limit-batches 3
+r18_s1        --epochs 2 --limit-batches 3 --seed 1
+r18_h2        --epochs 2 --limit-batches 3 --history 2 --history-dt 0.3

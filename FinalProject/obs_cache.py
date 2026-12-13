@@ -117,6 +117,81 @@ def build_or_load(data_dir, crop_top: int, image_size: Tuple[int, int],
     return ObsCache(root, index, image_size)
 
 
+def append_new_frames(data_dir, crop_top: int, image_size: Tuple[int, int],
+                      workers: int = 8) -> int:
+    """Add frames that are on disk but not yet in the cache, in place.
+
+    The cache is the only full copy of the older demos' images (their JPEGs
+    were never copied to the cluster), so it can't be rebuilt from scratch.
+    Rows are appended to images.npy where they stand and the .npy header is
+    rewritten with the new row count; nothing is copied, which matters on a
+    16 GB home quota. Returns how many frames were added."""
+    root = cache_dir(data_dir, crop_top, image_size)
+    index_path, images_path = root / 'index.json', root / 'images.npy'
+    if not images_path.exists():
+        build_or_load(data_dir, crop_top, image_size, workers=workers)
+        return len(json.load(open(index_path)))
+    index = json.load(open(index_path))
+    new = [f for f in _frame_paths(data_dir) if f"{f[0]}/{f[1]}" not in index]
+    if not new:
+        print(f"Image cache up to date ({len(index)} frames)")
+        return 0
+    # Frames whose JPEG isn't on disk yet are skipped, not an error: push
+    # uploads images in chunks, and a later chunk caches the rest.
+    present = [f for f in new if Path(f[2]).exists()]
+    if len(present) < len(new):
+        skipped = sorted({f[0] for f in new} - {f[0] for f in present})
+        print(f"Skipping {len(new) - len(present)} frames of trials {skipped} (images not uploaded yet)")
+    new = present
+    if not new:
+        print(f"Nothing to append yet ({len(index)} frames cached)")
+        return 0
+
+    h, w = image_size
+    resize = transforms.Compose([transforms.ToPILImage(), transforms.Resize(image_size)])
+
+    def work(job):
+        trial_number, frame_index, path, recorded_crop = job
+        bgr = cv2.imread(str(path))
+        if bgr is None:
+            raise ValueError(f"failed to read {path}")
+        rgb = cv2.cvtColor(bgr[crop_top - recorded_crop:], cv2.COLOR_BGR2RGB)
+        return np.ascontiguousarray(np.asarray(resize(rgb), dtype=np.uint8))
+
+    print(f"Appending {len(new)} new frames from trials {sorted({f[0] for f in new})} to {root}")
+    with open(images_path, 'r+b') as fh:
+        version = np.lib.format.read_magic(fh)
+        read_header = {(1, 0): np.lib.format.read_array_header_1_0,
+                       (2, 0): np.lib.format.read_array_header_2_0}[version]
+        shape, fortran, dtype = read_header(fh)
+        header_len = fh.tell()
+        if fortran or dtype != np.uint8 or tuple(shape[1:]) != (h, w, 3):
+            raise ValueError(f"unexpected cache layout {shape} {dtype}")
+        rows = shape[0]
+        if len(index) != rows:
+            raise ValueError(f"index has {len(index)} entries but images.npy has {rows} rows")
+        fh.seek(header_len + rows * h * w * 3)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for k, (frame, image) in enumerate(zip(new, pool.map(work, new))):
+                fh.write(image.tobytes())
+                index[f"{frame[0]}/{frame[1]}"] = rows + k
+        # Rewrite the header for the new row count; it must keep its length.
+        header = {'descr': np.lib.format.dtype_to_descr(dtype), 'fortran_order': False,
+                  'shape': (rows + len(new), h, w, 3)}
+        buf = __import__('io').BytesIO()
+        {(1, 0): np.lib.format.write_array_header_1_0,
+         (2, 0): np.lib.format.write_array_header_2_0}[version](buf, header)
+        if len(buf.getvalue()) != header_len:
+            raise RuntimeError("npy header length changed; rebuild the cache instead")
+        fh.seek(0)
+        fh.write(buf.getvalue())
+    tmp = index_path.with_suffix('.json.tmp')
+    json.dump(index, open(tmp, 'w'))
+    tmp.replace(index_path)                    # index last: a crash leaves the old index valid
+    print(f"Image cache now {len(index)} frames")
+    return len(new)
+
+
 if __name__ == '__main__':
     import argparse
     from dataloader import DEFAULT_DATA_DIR, IMAGE_SIZE, recorded_crops
@@ -124,6 +199,11 @@ if __name__ == '__main__':
     p.add_argument('--data-dir', default=str(DEFAULT_DATA_DIR))
     p.add_argument('--crop-top', type=int, default=None)
     p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--append', action='store_true',
+                   help="add frames of new trials to an existing cache in place")
     a = p.parse_args()
     crop = a.crop_top if a.crop_top is not None else max(recorded_crops(a.data_dir).values())
-    build_or_load(a.data_dir, crop, IMAGE_SIZE, workers=a.workers)
+    if a.append:
+        append_new_frames(a.data_dir, crop, IMAGE_SIZE, workers=a.workers)
+    else:
+        build_or_load(a.data_dir, crop, IMAGE_SIZE, workers=a.workers)

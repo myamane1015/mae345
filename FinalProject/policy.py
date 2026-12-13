@@ -31,6 +31,17 @@ Three deliberate choices, all of which matter more than the backbone:
     velocities only (no position, no yaw). Previous actions are deliberately
     not an input either: that invites the copycat/causal-confusion failure
     where the policy just repeats its last command.
+
+Optional frame history (`history` > 1): the head sees the current frame plus
+`history - 1` earlier ones, each run through the same trunk and concatenated.
+The camera only looks forward, so a pole the drone has just passed is gone from
+the current frame while it is still right beside the drone (flight 6 slid
+sideways into one for 12 s); earlier frames are the only place it still shows.
+The earlier frames are picked by time (`history_indices`), not by step count,
+because demos were logged at ~18 Hz and the flight loop runs at ~15 Hz.
+History carries the same copycat risk as a previous-action input - the motion
+between frames gives the last command away - so train_policy.py blanks the
+history at random and reports how much the result leans on it.
 """
 from __future__ import annotations
 
@@ -40,6 +51,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision
 
 # name -> (constructor, ImageNet weights enum, trunk output channels)
@@ -47,6 +59,10 @@ BACKBONES = {
     'resnet18': (torchvision.models.resnet18, 'ResNet18_Weights', 512),
     'resnet34': (torchvision.models.resnet34, 'ResNet34_Weights', 512),
     'resnet50': (torchvision.models.resnet50, 'ResNet50_Weights', 2048),
+}
+# Fine-tunable ViTs: name -> (CLS embedding size, input (H, W), multiples of 14)
+VIT_BACKBONES = {
+    'dinov2_vits14': (384, (140, 252)),
 }
 
 
@@ -93,49 +109,92 @@ class ChunkedVisuomotorPolicy(nn.Module):
         state_dim: int = 0,
         hidden: int = 512,
         dropout: float = 0.1,
+        history: int = 1,
     ):
         super().__init__()
-        if backbone not in BACKBONES:
-            raise ValueError(f"unknown backbone {backbone!r}, pick from {sorted(BACKBONES)}")
+        if backbone not in BACKBONES and backbone not in VIT_BACKBONES:
+            raise ValueError(f"unknown backbone {backbone!r}, pick from "
+                             f"{sorted(BACKBONES) + sorted(VIT_BACKBONES)}")
         if pool not in ('avg', 'spatial_softmax'):
             raise ValueError(f"unknown pool {pool!r}")
+        if history < 1:
+            raise ValueError(f"history counts the current frame, so it must be >= 1, got {history}")
         self.config = dict(num_actions=num_actions, chunk=chunk, backbone=backbone,
                            pretrained=pretrained, pool=pool, num_kp=num_kp,
-                           state_dim=state_dim, hidden=hidden, dropout=dropout)
+                           state_dim=state_dim, hidden=hidden, dropout=dropout,
+                           history=history)
         self.num_actions = num_actions
         self.chunk = chunk
         self.state_dim = state_dim
+        self.history = history
 
-        ctor, weights_attr, channels = BACKBONES[backbone]
-        weights = getattr(torchvision.models, weights_attr).IMAGENET1K_V1 if pretrained else None
-        trunk = ctor(weights=weights)
-        # Keep the convolutional trunk only; avgpool/fc are replaced below.
-        self.trunk = nn.Sequential(trunk.conv1, trunk.bn1, trunk.relu, trunk.maxpool,
-                                   trunk.layer1, trunk.layer2, trunk.layer3, trunk.layer4)
+        self.vit_input = None
+        if backbone in VIT_BACKBONES:
+            # Fine-tuned DINOv2: the trunk returns the CLS embedding directly.
+            # ViT/14 needs sides that are multiples of 14, so frames are resized
+            # 144x256 -> 140x252 inside the model; preprocessing stays unchanged.
+            channels, self.vit_input = VIT_BACKBONES[backbone]
+            self.trunk = torch.hub.load('facebookresearch/dinov2', backbone,
+                                        pretrained=pretrained, verbose=False)
+            self.pool = nn.Identity()
+            pooled_dim = channels
+        else:
+            ctor, weights_attr, channels = BACKBONES[backbone]
+            weights = getattr(torchvision.models, weights_attr).IMAGENET1K_V1 if pretrained else None
+            trunk = ctor(weights=weights)
+            # Keep the convolutional trunk only; avgpool/fc are replaced below.
+            self.trunk = nn.Sequential(trunk.conv1, trunk.bn1, trunk.relu, trunk.maxpool,
+                                       trunk.layer1, trunk.layer2, trunk.layer3, trunk.layer4)
 
-        if pool == 'avg':
+        if self.vit_input is not None:
+            pass
+        elif pool == 'avg':
             self.pool = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten())
             pooled_dim = channels
         else:
             self.pool = SpatialSoftmax(channels, num_kp)
             pooled_dim = self.pool.out_dim
 
+        # history == 1 keeps exactly the single-frame layer shapes, so older
+        # checkpoints load unchanged.
         self.head = nn.Sequential(
-            nn.Linear(pooled_dim + state_dim, hidden),
+            nn.Linear(history * pooled_dim + state_dim, hidden),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden, chunk * num_actions),
         )
 
-    def forward(self, observation: torch.Tensor,
-                state: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """observation [B,3,H,W] (+ state [B,state_dim]) -> logits [B,chunk,num_actions]."""
-        f = self.pool(self.trunk(observation))
+    def encode(self, frames: torch.Tensor) -> torch.Tensor:
+        """frames [N,3,H,W] -> one feature vector per frame [N,D]. Flight calls
+        this once per new camera frame and keeps the results (FrameHistory), so
+        history costs no extra trunk passes in the control loop."""
+        if self.vit_input is not None:
+            frames = F.interpolate(frames, size=self.vit_input, mode='bilinear',
+                                   align_corners=False, antialias=True)
+        return self.pool(self.trunk(frames))
+
+    def decide(self, features: torch.Tensor,
+               state: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """features [B,history,D], newest first (+ state) -> logits [B,chunk,num_actions]."""
+        if features.shape[1] != self.history:
+            raise ValueError(f"this policy takes {self.history} frame(s) per step, "
+                             f"got {features.shape[1]}")
+        f = features.flatten(1)
         if self.state_dim:
             if state is None:
                 raise ValueError("this policy was trained with a state input; pass state=")
             f = torch.cat([f, state.to(f.dtype)], dim=1)
         return self.head(f).view(-1, self.chunk, self.num_actions)
+
+    def forward(self, observation: torch.Tensor,
+                state: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """observation [B,3,H,W], or [B,history,3,H,W] newest first (+ state
+        [B,state_dim]) -> logits [B,chunk,num_actions]."""
+        if observation.dim() == 4:
+            observation = observation.unsqueeze(1)
+        b, t = observation.shape[:2]
+        features = self.encode(observation.flatten(0, 1)).view(b, t, -1)
+        return self.decide(features, state)
 
     def param_groups(self, backbone_lr: float, head_lr: float, weight_decay: float):
         """Lower LR on the pretrained trunk than on the randomly-initialised head."""
@@ -210,6 +269,51 @@ class TemporalEnsembler:
         return num / den
 
 
+def history_indices(times, i: int, frames: int, dt: float, first: int = 0) -> List[int]:
+    """Which frames a policy with `frames` frames of history sees at step `i`:
+    [i, the frame nearest in time to times[i] - dt, nearest to times[i] - 2*dt, ...].
+
+    `times` are the frames' timestamps in seconds, ascending. Nothing before
+    `first` is used: when the history reaches back past the start of the
+    episode it repeats the first frame, which is also all a flight has in its
+    first moments. Training (ChunkedILDataset) and flight (FrameHistory) both
+    go through this function, so they cannot disagree."""
+    window = np.asarray(times[first:i + 1], dtype=np.float64)
+    picks = [i]
+    for k in range(1, frames):
+        target = window[-1] - k * dt
+        j = int(np.searchsorted(window, target))           # first frame at or after target
+        if j > 0 and (j == len(window) or target - window[j - 1] <= window[j] - target):
+            j -= 1                                         # the one before it is nearer
+        picks.append(first + j)
+    return picks
+
+
+class FrameHistory:
+    """Flight-side frame memory: push the newest frame's features, get back the
+    stack the policy was trained on (newest first, then ~dt ago, ~2*dt ago...)."""
+
+    def __init__(self, frames: int, dt: float):
+        self.frames, self.dt = frames, dt
+        self.times: List[float] = []
+        self.items: list = []
+
+    def reset(self):
+        self.times.clear()
+        self.items.clear()
+
+    def push(self, t: float, item) -> list:
+        self.times.append(t)
+        self.items.append(item)
+        # Keep one frame beyond the oldest instant history can ask for, so the
+        # "nearest frame" there can still be the one just before it.
+        horizon = t - (self.frames - 1) * self.dt
+        keep = max(int(np.searchsorted(self.times, horizon)) - 1, 0)
+        del self.times[:keep], self.items[:keep]
+        return [self.items[j] for j in
+                history_indices(self.times, len(self.times) - 1, self.frames, self.dt)]
+
+
 def grouped_decision(probs: np.ndarray, action_set) -> int:
     """Pick an action by direction groups instead of flat argmax.
 
@@ -241,11 +345,11 @@ def grouped_decision(probs: np.ndarray, action_set) -> int:
 def build_policy(stats: Dict, chunk: int = 5, backbone: str = 'resnet18',
                  pretrained: bool = True, pool: str = 'avg', num_kp: int = 32,
                  state_dim: int = 0, hidden: int = 512,
-                 dropout: float = 0.1) -> ChunkedVisuomotorPolicy:
+                 dropout: float = 0.1, history: int = 1) -> ChunkedVisuomotorPolicy:
     return ChunkedVisuomotorPolicy(num_actions=len(stats['action_set']), chunk=chunk,
                                    backbone=backbone, pretrained=pretrained, pool=pool,
                                    num_kp=num_kp, state_dim=state_dim, hidden=hidden,
-                                   dropout=dropout)
+                                   dropout=dropout, history=history)
 
 
 def load_policy(path: str, device: str = 'cpu') -> Tuple[ChunkedVisuomotorPolicy, Dict]:

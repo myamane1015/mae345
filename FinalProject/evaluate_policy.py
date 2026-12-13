@@ -94,6 +94,10 @@ def main():
 
     device = device_pick()
     model, ckpt = load_policy(args.model, device=device)
+    if (ckpt.get('history') or {}).get('frames', 1) > 1:
+        raise SystemExit("this replay feeds one frame per step, so it cannot score a "
+                         "frame-history checkpoint yet; use the still-history numbers "
+                         "train_policy.py prints")
     stats = ckpt['stats']
     action_set = [tuple(a) for a in stats['action_set']]
     action_index = {a: i for i, a in enumerate(action_set)}

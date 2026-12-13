@@ -3,6 +3,7 @@ Fly the trained imitation-learning policy on the Crazyflie.
 
     conda activate mae345-il        # has both cflib and torch
     python fly_policy.py --group <radio channel> --camera <receiver index>
+    python fly_policy.py --estimator-check     # no flight: does the estimator settle?
 
 Follows the structure of keyboard_control_IL.py (connect, arm, PID setup,
 take off, 20 Hz command loop, land), with the network in place of the
@@ -41,7 +42,8 @@ from cflib.positioning.motion_commander import MotionCommander
 
 from dataloader import preprocess_frame, mean_forward_distance
 import feat_cache
-from policy import TemporalEnsembler, grouped_decision, load_frozen_encoder, load_policy
+from policy import (FrameHistory, TemporalEnsembler, grouped_decision, load_frozen_encoder,
+                    load_policy)
 
 try:
     from pynput import keyboard
@@ -57,20 +59,159 @@ VELOCITY = 0.2
 
 
 # --- estimator / PID setup, same as keyboard_control_IL.py and the labs ----
-def wait_for_position_estimator(scf):
+EST_AXES = (('x', 'kalman.varPX'), ('y', 'kalman.varPY'), ('z', 'kalman.varPZ'))
+EST_PERIOD_MS = 500
+EST_WINDOW = 10          # variance samples -> a 5 s window
+EST_TOLERANCE = 0.001    # each axis' variance must move less than this over the window
+EST_HINT_EVERY_S = 15.0  # a healthy drone settles in ~5 s; past this, say what to check
+DRIFT_WARN_M = 0.3       # position estimate moving this far during takeoff + hover is not normal
+TAKEOFF_MIN_FRACTION = 0.5  # below this fraction of TAKEOFF_HEIGHT after the hover = never took off
+# Shown next to the variances when this firmware logs them (23 of the 26 bytes
+# one log packet can carry).
+EST_DIAG_VARS = ('stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z',
+                 'stabilizer.roll', 'stabilizer.pitch', 'range.zrange', 'motion.squal')
+
+
+class EstimatorMonitor:
+    """The labs' convergence rule - every axis' Kalman position variance has
+    stopped moving over the last EST_WINDOW samples - kept as plain data, so the
+    wait loop can show which axis is holding things up."""
+
+    def __init__(self):
+        self.hist = {axis: [] for axis, _ in EST_AXES}
+
+    def update(self, sample: dict) -> dict:
+        """Feed one variance sample. Returns each axis' spread (max - min) over
+        the window, or None while the window is still filling."""
+        spreads = {}
+        for axis, key in EST_AXES:
+            h = self.hist[axis]
+            h.append(float(sample[key]))
+            del h[:-EST_WINDOW]
+            spreads[axis] = max(h) - min(h) if len(h) == EST_WINDOW else None
+        return spreads
+
+    @staticmethod
+    def unsettled(spreads: dict) -> list:
+        """Axes that keep the estimator from counting as converged (NaN included)."""
+        return [a for a, s in spreads.items() if s is None or not s < EST_TOLERANCE]
+
+
+def estimator_status(elapsed: float, sample: dict, spreads: dict, diag: dict) -> str:
+    """One line: per axis the variance and how far it moved over the window
+    ('!' = still moving), then where the drone thinks it is and what the Flow
+    deck sees."""
+    parts = []
+    for axis, key in EST_AXES:
+        s = spreads[axis]
+        moved = '  ...  ' if s is None else f"{s:.5f}"
+        mark = '!' if s is None or not s < EST_TOLERANCE else ' '
+        parts.append(f"{axis} {float(sample[key]):.5f}/{moved}{mark}")
+    line = f"  [estimator] t+{elapsed:5.1f}s  " + "  ".join(parts)
+    if all(k in diag for k in ('stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z')):
+        line += (f" | pos {diag['stateEstimate.x']:+.2f} {diag['stateEstimate.y']:+.2f} "
+                 f"{diag['stateEstimate.z']:+.2f} m")
+    if 'stabilizer.roll' in diag and 'stabilizer.pitch' in diag:
+        line += f" | tilt {diag['stabilizer.roll']:+.1f} {diag['stabilizer.pitch']:+.1f} deg"
+    if 'range.zrange' in diag:
+        line += f" | floor {diag['range.zrange']:.0f} mm"
+    if 'motion.squal' in diag:
+        line += f" | flow quality {diag['motion.squal']:.0f}"
+    return line
+
+
+def estimator_hint(elapsed: float, unsettled: list, diag: dict, deck: str) -> str:
+    tilt = ''
+    if 'stabilizer.roll' in diag and 'stabilizer.pitch' in diag:
+        tilt = (f" (tilt now: roll {diag['stabilizer.roll']:+.1f}, "
+                f"pitch {diag['stabilizer.pitch']:+.1f} deg)")
+    return "\n".join([
+        f"  [estimator] not settled after {elapsed:.0f} s (still moving: "
+        f"{', '.join(unsettled)}). Not armed yet; Ctrl-C aborts. Check, most likely first:",
+        f"      - the drone is flat, still and hands-off{tilt}",
+        "      - the Flow deck has a clear view of the floor: turf blades or dirt on",
+        "        its lens blind it, so take off from the flat pad",
+        f"      - the Flow deck is seated (deck: {deck}); if not detected, reseat it",
+        "        and power-cycle the drone",
+        "      - power-cycle the drone on the pad, then rerun",
+    ])
+
+
+def flow_deck_state(scf) -> str:
+    """'detected', 'NOT detected' or 'unknown', from the deck-detection params."""
+    found = None
+    for name in ('deck.bcFlow2', 'deck.bcFlow'):
+        try:
+            if scf.cf.param.toc.get_element_by_complete_name(name) is None:
+                continue
+            found = bool(found) or int(scf.cf.param.get_value(name)) == 1
+        except Exception:
+            pass
+    return 'unknown' if found is None else ('detected' if found else 'NOT detected')
+
+
+def monitor_estimator(scf, until_settled: bool = True, seconds: float | None = None):
+    """Print the estimator's state once a second. With until_settled, return as
+    soon as the labs' convergence rule holds (the pre-flight wait); otherwise
+    keep printing for `seconds` (the --estimator-check watch)."""
     from cflib.crazyflie.syncLogger import SyncLogger
+    var_config = LogConfig(name='Kalman Variance', period_in_ms=EST_PERIOD_MS)
+    for _, key in EST_AXES:
+        var_config.add_variable(key, 'float')
+    configs = [var_config]
+    toc = scf.cf.log.toc
+    diag_vars = [v for v in EST_DIAG_VARS if toc.get_element_by_complete_name(v) is not None]
+    if diag_vars:
+        diag_config = LogConfig(name='Estimator Diag', period_in_ms=EST_PERIOD_MS)
+        for v in diag_vars:
+            diag_config.add_variable(v)
+        configs.append(diag_config)
+
+    monitor, diag = EstimatorMonitor(), {}
+    t0, next_hint, n = time.time(), EST_HINT_EVERY_S, 0
+    with SyncLogger(scf, configs) as logger:
+        for _, data, config in logger:
+            if config is not var_config:
+                diag = data
+                continue
+            n += 1
+            elapsed = time.time() - t0
+            spreads = monitor.update(data)
+            unsettled = monitor.unsettled(spreads)
+            done = (not unsettled) if until_settled else (elapsed >= seconds)
+            if done or n % 2 == 0:
+                print(estimator_status(elapsed, data, spreads, diag))
+            if done:
+                return
+            if unsettled and elapsed >= next_hint:
+                next_hint += EST_HINT_EVERY_S
+                print(estimator_hint(elapsed, unsettled, diag, flow_deck_state(scf)))
+    # The logger only stops by itself when the radio link drops.
+    raise SystemExit("Radio link to the drone dropped while waiting for the estimator; "
+                     "not flying. Check the drone's battery and power, then rerun.")
+
+
+def wait_for_position_estimator(scf):
     print('Waiting for estimator to find position...')
-    log_config = LogConfig(name='Kalman Variance', period_in_ms=500)
-    for var in ('kalman.varPX', 'kalman.varPY', 'kalman.varPZ'):
-        log_config.add_variable(var, 'float')
-    hist = {v: [1000] * 10 for v in ('x', 'y', 'z')}
-    with SyncLogger(scf, log_config) as logger:
-        for entry in logger:
-            d = entry[1]
-            for v, k in (('x', 'kalman.varPX'), ('y', 'kalman.varPY'), ('z', 'kalman.varPZ')):
-                hist[v].append(d[k]); hist[v].pop(0)
-            if all(max(hist[v]) - min(hist[v]) < 0.001 for v in hist):
-                break
+    print(f"  [estimator] Flow deck: {flow_deck_state(scf)}. Per axis: variance / its change "
+          f"over the last {EST_WINDOW * EST_PERIOD_MS / 1000:.0f} s; "
+          f"'!' = still moving (needs < {EST_TOLERANCE})")
+    monitor_estimator(scf, until_settled=True)
+
+
+def estimator_check(uri: str, seconds: float = 15.0):
+    """Connect, reset the estimator exactly as a flight does, then keep printing
+    its readings. Never arms: use it to see whether the estimator settles and
+    stays put with the drone sitting on its takeoff spot."""
+    cflib.crtp.init_drivers(enable_debug_driver=False)
+    print(f"Connecting to {uri} ...")
+    with SyncCrazyflie(uri, cf=Crazyflie(rw_cache='./cache')) as scf:
+        set_pid_controller(scf)
+        print(f"Battery: {read_vbat(scf):.2f} V")
+        print(f"Settled. Watching for {seconds:.0f} s more (drone stays disarmed): the "
+              "position should hold still.")
+        monitor_estimator(scf, until_settled=False, seconds=seconds)
+    print("Estimator check done.")
 
 
 def read_vbat(scf) -> float:
@@ -84,6 +225,29 @@ def read_vbat(scf) -> float:
         for entry in logger:
             return float(entry[1]['pm.vbat'])
     return float('nan')
+
+
+def supervisor_problem(cf) -> str | None:
+    """Why the firmware supervisor will refuse to fly, or None if it will.
+    It ignores setpoints silently when it refuses, so without this check a
+    flight "takes off" and then runs its whole loop with the drone sitting on
+    the floor. A crashed state is cleared by a recovery request; a locked one
+    (entered after a tumble or hard crash) only by a power cycle."""
+    sup = cf.supervisor
+    if sup.is_crashed:
+        print("Supervisor reports a crash from an earlier flight: sending crash recovery")
+        sup.send_crash_recovery_request()
+        time.sleep(0.5)
+    states = sup.read_state_list()
+    print(f"Supervisor: {', '.join(states) or '(no flags)'}")
+    if 'Is locked' in states:
+        return ("the drone is LOCKED: it tumbled or crashed on an earlier flight and has not "
+                "been power-cycled since. Power-cycle it on the pad and rerun.")
+    if 'Is tumbled' in states:
+        return "the drone reads as tumbled: set it flat on the pad."
+    if 'Is crashed' in states:
+        return "crash recovery did not clear the crashed state: power-cycle the drone."
+    return None
 
 
 def set_pid_controller(scf):
@@ -106,6 +270,7 @@ class FlightLogger:
         import queue
         from threading import Thread
         self.dir = None
+        self.model_path = None
         root = Path(root)
         root.mkdir(exist_ok=True)
         n = 1 + max([int(d.name.split('_')[1]) for d in root.glob('flight_*')] or [0])
@@ -145,7 +310,7 @@ class FlightLogger:
         self.q.put(None)
         self.writer.join(timeout=10)
         json.dump({'action_set': [list(a) for a in action_set],
-                   'end_reason': reason, 'entries': self.entries},
+                   'end_reason': reason, 'model': self.model_path, 'entries': self.entries},
                   open(self.dir / 'flight_log.json', 'w'))
         self._render(action_set)
         print(f"Flight log saved: {self.dir} ({len(self.entries)} steps, "
@@ -216,6 +381,14 @@ class PolicyFlight:
             self.vel_mean = ss['mean'][3:6].cpu().clone()   # math happens on CPU
             self.vel_std = ss['std'][3:6].cpu().clone()
         self.ensembler = TemporalEnsembler(chunk=ckpt['chunk'], decay=args.ensemble_decay)
+        # Frame history, as trained: the current frame plus the ones nearest
+        # dt, 2*dt, ... seconds ago. Checkpoints without it see one frame.
+        history = ckpt.get('history') or {'frames': 1, 'dt': 0.0}
+        if history['frames'] > 1 and self.frozen:
+            raise SystemExit("frame history is only implemented for fine-tuned checkpoints")
+        self.frames = FrameHistory(history['frames'], history['dt'])
+        if history['frames'] > 1:
+            print(f"Frame history: {history['frames']} frames, {history['dt']:.2f} s apart")
         arch = ckpt['model_config'].get('backbone') or ckpt['model_config'].get('encoder')
         print(f"Policy: {arch} ({ckpt.get('policy_type', 'finetuned')}) on {device}, chunk {ckpt['chunk']}, "
               f"crop {self.stats['crop_top']}, actions {self.action_set}")
@@ -223,6 +396,7 @@ class PolicyFlight:
               f"accuracy {ckpt['metrics']['accuracy']:.3f} (epoch {ckpt['metrics']['epoch']})")
 
         self.stop_event = Event()   # set from anywhere -> land now
+        self.pending_log = None     # (FlightLogger, end reason), closed after landing
         self.position = {'x': 0.0, 'y': 0.0, 'z': 0.0}
         self.velocity = {'vx': 0.0, 'vy': 0.0, 'vz': 0.0}
 
@@ -288,20 +462,11 @@ class PolicyFlight:
                     print("WARNING: battery is low -- the camera transmitter is "
                           "likely to brown out into static under motor load. "
                           "Swap to a fresh battery for a usable flight.")
-                print("Arming...")
-                self.phase = 'ARMING (motors idle)'
-                cf.platform.send_arming_request(True)
-                time.sleep(1.0)
-                print("Taking off...")
-                self.phase = 'TAKEOFF (motors spinning)'
-                mc.take_off(TAKEOFF_HEIGHT, velocity=VELOCITY)
-                self.phase = 'HOVER'
-                print("Hovering 3 s to stabilize PID...")
-                time.sleep(3)
-                self.phase = 'FLYING'
-                watch_stop.set()         # control loop takes over the camera
-                time.sleep(0.1)
-                self.control_loop(mc)
+                if self._takeoff(cf, mc):
+                    self.phase = 'FLYING'
+                    watch_stop.set()         # control loop takes over the camera
+                    time.sleep(0.1)
+                    self.control_loop(mc)
             finally:
                 watch_stop.set()
                 print("Landing...")
@@ -310,11 +475,61 @@ class PolicyFlight:
                 except Exception as e:
                     print(f"land() failed ({e}); sending stop setpoint")
                     cf.commander.send_stop_setpoint()
-                cf.platform.send_arming_request(False)
+                cf.supervisor.send_arming_request(False)
                 if listener is not None:
                     listener.stop()
+                # Only now, with the drone down: writing the log and rendering
+                # the review video takes seconds, and until mc.land() the
+                # MotionCommander keeps replaying the last velocity command.
+                if self.pending_log is not None:
+                    self.pending_log[0].close(self.action_set, self.pending_log[1])
         self.cap.release()
         print("Done.")
+
+    def _takeoff(self, cf, mc) -> bool:
+        """Arm, take off and hover, verifying each step actually happened.
+        False (after saying why) means do not start the policy loop."""
+        problem = supervisor_problem(cf)
+        if problem:
+            print(f"ABORT before arming: {problem}")
+            return False
+        print("Arming...")
+        self.phase = 'ARMING (motors idle)'
+        cf.supervisor.send_arming_request(True)
+        time.sleep(1.0)
+        # ESC/Ctrl-C pressed before takeoff means "don't fly", not "fly, then land".
+        if self.stop_event.is_set():
+            print("ESC pressed before takeoff -> not taking off")
+            return False
+        if not cf.supervisor.is_armed:
+            print("ABORT: the drone refused to arm (supervisor: "
+                  f"{', '.join(cf.supervisor.read_state_list()) or 'no flags'}). "
+                  "Power-cycle it on the pad and rerun.")
+            return False
+        print("Taking off...")
+        self.phase = 'TAKEOFF (motors spinning)'
+        mc.take_off(TAKEOFF_HEIGHT, velocity=VELOCITY)
+        self.phase = 'HOVER'
+        print("Hovering 3 s to stabilize PID...")
+        if self.stop_event.wait(3.0):          # ESC during the hover lands at once
+            print("ESC during hover -> landing")
+            return False
+        # The estimator was reset to the origin on the ground, so anything
+        # beyond a few cm here is drift (real, or the estimator's).
+        p = self.position
+        print(f"Position estimate after takeoff + hover: x {p['x']:+.2f}, "
+              f"y {p['y']:+.2f}, z {p['z']:.2f} m")
+        if p['z'] < TAKEOFF_MIN_FRACTION * TAKEOFF_HEIGHT:
+            print(f"ABORT: still on the ground after takeoff (z {p['z']:.2f} m, expected "
+                  f"~{TAKEOFF_HEIGHT} m; supervisor: "
+                  f"{', '.join(cf.supervisor.read_state_list()) or 'no flags'}). "
+                  "Power-cycle the drone on the pad and rerun.")
+            return False
+        if max(abs(p['x']), abs(p['y'])) > DRIFT_WARN_M:
+            print(f"WARNING: the estimate moved more than {DRIFT_WARN_M} m before "
+                  "the policy took over - the Flow deck is not tracking the floor "
+                  "well; expect a skewed flight.")
+        return True
 
     def control_loop(self, mc):
         dt = 1.0 / CONTROL_RATE_HZ
@@ -323,7 +538,10 @@ class PolicyFlight:
         print(f"Flying. Landing at x - x0 >= {land_x:.2f} m, "
               f"or after {self.args.max_seconds:.0f} s, or on ESC/Ctrl-C.")
         self.ensembler.reset()
+        self.frames.reset()       # no frames from before this point (camera check, hover)
         logger = None if self.args.no_log else FlightLogger()
+        if logger is not None:
+            logger.model_path = str(self.args.model)   # which checkpoint flew this
         end_reason = 'stop_event'
         t_start = time.time()
         last_frame_t = time.time()
@@ -380,8 +598,10 @@ class PolicyFlight:
             end_reason = 'ctrl-c'
             print("Ctrl-C -> landing")
         finally:
+            # run() closes the log after landing, so the drone is not left
+            # flying its last command while the review video renders.
             if logger is not None:
-                logger.close(self.action_set, end_reason)
+                self.pending_log = (logger, end_reason)
 
     @staticmethod
     def is_static(frame, prev) -> bool:
@@ -417,6 +637,7 @@ class PolicyFlight:
         arrow = {1: '<- LEFT', 0: 'STRAIGHT', -1: 'RIGHT ->'}
         win = 'camera check (ENTER=fly, ESC=abort)'
         self.ensembler.reset()
+        self.frames.reset()       # no frames from before this point (camera check, hover)
         t_pred, probs_txt, fps, n, t0 = 0.0, '...', 0.0, 0, time.time()
         prev_gray, static_run = None, 0
         try:
@@ -484,7 +705,11 @@ class PolicyFlight:
             else:
                 x = preprocess_frame(frame_bgr, self.stats['crop_top'],
                                      tuple(self.stats['image_size'])).to(self.device)
-                logits = self.model(x, state)
+                # Only the new frame goes through the trunk; earlier frames'
+                # features are reused, so history adds no trunk passes.
+                features = self.model.encode(x)                       # [1, D]
+                stack = torch.stack(self.frames.push(time.time(), features), dim=1)
+                logits = self.model.decide(stack, state)              # stack [1, history, D]
             return logits.softmax(dim=-1)[0].cpu().numpy()
 
     def dry_run(self, iters=60):
@@ -556,7 +781,7 @@ def detect_camera(max_index: int = 6) -> int:
     for idx in range(max_index):
         cap = cv2.VideoCapture(idx)
         if not cap.isOpened():
-            continue
+            break          # indices are contiguous; probing past the end only logs errors
         ret, frame = cap.read()
         cap.release()
         if ret and frame is not None:
@@ -593,6 +818,13 @@ def detect_drone() -> str:
         while True:
             pick = input("Which one? ").strip()
             if pick.isdigit() and int(pick) < len(uris):
+                # The radio link and the video link are separate: picking a
+                # drone here does not pick its video. The receiver shows
+                # whichever camera transmitter it is tuned to.
+                print("NOTE: several drones are on. The video receiver shows whichever drone's "
+                      "camera it is tuned to, not necessarily this one. In the camera check, "
+                      "wave a hand in front of THIS drone's camera; if the view doesn't react, "
+                      "hold the receiver's left button to rescan, or power off the other drone.")
                 return uris[int(pick)]
     while True:
         ch = input("No drone found by scan. Enter your radio channel (--group number): ").strip()
@@ -631,8 +863,13 @@ def parse_args():
                         "use if the process crashes with 'trace trap' after arming")
     p.add_argument('--camera-check', action='store_true',
                    help="run ONLY the camera detection + live-view check, no flight")
+    p.add_argument('--estimator-check', action='store_true',
+                   help="run ONLY the estimator setup and print its readings; never arms")
     args = p.parse_args()
     if args.dry_run:
+        return args
+    if args.estimator_check:
+        args.uri = (f'radio://0/{args.group}/2M' if args.group is not None else detect_drone())
         return args
     if not args.camera_check:
         args.uri = (f'radio://0/{args.group}/2M' if args.group is not None else detect_drone())
@@ -646,7 +883,11 @@ def parse_args():
 
 
 if __name__ == '__main__':
-    flight = PolicyFlight(parse_args())
+    cli_args = parse_args()
+    if cli_args.estimator_check:          # needs neither the model nor the camera
+        estimator_check(cli_args.uri)
+        sys.exit(0)
+    flight = PolicyFlight(cli_args)
     if flight.args.dry_run:
         flight.dry_run()
     elif flight.args.camera_check:

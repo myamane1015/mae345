@@ -36,7 +36,7 @@ from dataloader import (CrazyflieILDataset, DEFAULT_DATA_DIR, IMAGE_SIZE,
                         recorded_crops, split_trials)
 import obs_cache
 import feat_cache
-from policy import ENCODERS, FrozenFeaturePolicy, ModelEMA, build_policy
+from policy import ENCODERS, FrozenFeaturePolicy, ModelEMA, build_policy, history_indices
 
 STATE_SUBSETS = {          # --state-input: which state entries the policy may see
     'none': [],
@@ -56,12 +56,29 @@ class ChunkedILDataset(CrazyflieILDataset):
         the transform's Resize is then a no-op; augmentation still randomizes).
     Mirror augmentation flips the image, the state AND every class in the
     chunk, so a flipped sample stays a valid demonstration.
+
+    With `history` > 1 the observation is [history, 3, H, W], newest first:
+    the current frame and the frames nearest `history_dt`, 2 * `history_dt`...
+    seconds earlier (policy.history_indices, the same rule flight uses). All
+    frames of a sample share one mirror decision and one draw of the affine /
+    color augmentation - the camera did not move or change color between them.
+    `history_dropout` is the fraction of training samples whose history is
+    replaced by copies of the current frame: the motion between frames gives
+    the pilot's last command away, and a policy that can always read it learns
+    to repeat itself instead of looking (the copycat problem, see policy.py).
     """
 
-    def __init__(self, *args, chunk: int = 5, cache=None, state_subset=None, **kwargs):
+    def __init__(self, *args, chunk: int = 5, cache=None, state_subset=None,
+                 history: int = 1, history_dt: float = 0.0, history_dropout: float = 0.0,
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self.chunk = chunk
         self.cache = cache
+        self.history = history
+        self.history_dt = history_dt
+        self.history_dropout = history_dropout
+        self.times = [np.array([e['timestamp'] for e in trial['data_log']], dtype=np.float64)
+                      for trial in self.trials]
         self.state_subset_idx = ([STATE_KEYS.index(k) for k in state_subset]
                                  if state_subset else [])
         # class index -> class index of the mirrored action
@@ -69,21 +86,45 @@ class ChunkedILDataset(CrazyflieILDataset):
             [self._action_index[_action_key(np.array(a) * MIRROR_ACTION)]
              for a in self.action_set], dtype=torch.long)
 
+    def _image(self, trial, i):
+        image = self.cache.get(trial['trial_number'], i) if self.cache is not None else None
+        if image is None:
+            import cv2
+            path = trial['trial_dir'] / trial['data_log'][i]['image_path']
+            bgr = cv2.imread(str(path))
+            if bgr is None:
+                raise ValueError(f"failed to read {path}")
+            image = cv2.cvtColor(bgr[trial['extra_crop']:], cv2.COLOR_BGR2RGB)
+        return image
+
+    def _frames(self, t, i):
+        """Frame indices of this sample's observation, newest first."""
+        if self.history == 1:
+            return [i]
+        if self.augment and torch.rand(()).item() < self.history_dropout:
+            return [i] * self.history
+        return history_indices(self.times[t], i, self.history, self.history_dt,
+                               first=self.trials[t]['start'])
+
+    def _transform_together(self, images):
+        """self.transform on every image with the SAME random draw. torchvision's
+        random transforms read torch's global RNG, so rewinding it before each
+        image replays the identical affine and color jitter."""
+        if len(images) == 1:
+            return self.transform(images[0])
+        rng = torch.get_rng_state()
+        out = []
+        for image in images:
+            torch.set_rng_state(rng)
+            out.append(self.transform(image))
+        return torch.stack(out)
+
     def __getitem__(self, idx):
         t, i = self.samples[idx]
         trial = self.trials[t]
         entry = trial['data_log'][i]
 
-        if self.cache is not None:
-            image = self.cache.get(trial['trial_number'], i)
-        else:
-            image = None
-        if image is None:
-            import cv2
-            bgr = cv2.imread(str(trial['trial_dir'] / entry['image_path']))
-            if bgr is None:
-                raise ValueError(f"failed to read {trial['trial_dir'] / entry['image_path']}")
-            image = cv2.cvtColor(bgr[trial['extra_crop']:], cv2.COLOR_BGR2RGB)
+        images = [self._image(trial, j) for j in self._frames(t, i)]
 
         state = np.array([entry['state'][k] for k in STATE_KEYS], dtype=np.float32)
         last = trial['end'] - 1
@@ -92,7 +133,7 @@ class ChunkedILDataset(CrazyflieILDataset):
              for k in range(self.chunk)], dtype=torch.long)
 
         if self.augment and np.random.random() < 0.5:
-            image = np.ascontiguousarray(image[:, ::-1])
+            images = [np.ascontiguousarray(image[:, ::-1]) for image in images]
             state = state * MIRROR_STATE
             classes = self.mirror_class[classes]
 
@@ -102,7 +143,7 @@ class ChunkedILDataset(CrazyflieILDataset):
         if self.state_subset_idx:
             state = state[self.state_subset_idx]
 
-        return {'observation': self.transform(image), 'state': state,
+        return {'observation': self._transform_together(images), 'state': state,
                 'action_classes': classes}
 
 
@@ -155,16 +196,27 @@ def make_datasets(args):
                  else obs_cache.build_or_load(args.data_dir, crop_top, IMAGE_SIZE,
                                               workers=args.cache_workers))
     train_trials, val_trials = split_trials(args.data_dir, args.val_fraction, args.split_seed)
+    if args.val_trials:
+        # A fixed validation set, so models trained on more demos are scored on
+        # the same flights as older ones; every other trial goes to training.
+        val_trials = sorted(int(t) for t in args.val_trials.split(','))
+        everything = sorted(set(train_trials) | set(split_trials(args.data_dir, args.val_fraction,
+                                                                 args.split_seed)[1]))
+        missing = set(val_trials) - set(everything)
+        if missing:
+            raise SystemExit(f"--val-trials {sorted(missing)} are not in {args.data_dir}")
+        train_trials = [t for t in everything if t not in val_trials]
     print(f"Split (seed {args.split_seed}): {len(train_trials)} train / {len(val_trials)} val trials; "
           f"val = {val_trials}")
 
     subset = STATE_SUBSETS[args.state_input]
     common = dict(data_dir=args.data_dir, image_size=IMAGE_SIZE, crop_top=crop_top,
-                  chunk=args.chunk, state_subset=subset)
+                  chunk=args.chunk, state_subset=subset, aug=args.aug)
     if frozen:
         common['features'] = features
     else:
-        common['cache'] = cache
+        common.update(cache=cache, history=args.history, history_dt=args.history_dt,
+                      history_dropout=args.history_dropout)
     cls = FrozenChunkedDataset if frozen else ChunkedILDataset
     # Action set over ALL trials so no split lacks a class (mirrors create_dataloaders).
     all_actions = np.concatenate([
@@ -192,10 +244,24 @@ def class_weights(dataset) -> torch.Tensor:
     return w / w.mean()
 
 
+def _recall_summary(confusion):
+    recalls = confusion.diag().float() / confusion.sum(dim=1).clamp(min=1).float()
+    present = confusion.sum(dim=1) > 0
+    accuracy = (confusion.diag().sum() / confusion.sum().clamp(min=1)).item()
+    return accuracy, recalls[present].mean().item(), recalls.tolist()
+
+
 @torch.no_grad()
 def evaluate(model, loader, device, num_actions, use_state):
     model.eval()
     confusion = torch.zeros(num_actions, num_actions, dtype=torch.long)
+    # History policies are scored a second time with every history frame
+    # replaced by the current one. That removes the motion between frames -
+    # the cue that leaks the pilot's previous command - and leaves what the
+    # policy can tell from the scene alone. A large drop means the headline
+    # number is mostly "repeat what the pilot was already doing".
+    still = torch.zeros_like(confusion)
+    has_history = False
     loss_sum, n = 0.0, 0
     for batch in loader:
         obs = batch['observation'].to(device)
@@ -208,22 +274,32 @@ def evaluate(model, loader, device, num_actions, use_state):
         pred0 = logits[:, 0].argmax(dim=1)                     # judge on the executed step
         for tgt, prd in zip(target[:, 0].cpu(), pred0.cpu()):
             confusion[tgt, prd] += 1
-    recalls = confusion.diag().float() / confusion.sum(dim=1).clamp(min=1).float()
-    present = confusion.sum(dim=1) > 0
-    return {
+        if obs.dim() == 5 and obs.shape[1] > 1:
+            has_history = True
+            frozen_obs = obs[:, :1].expand(-1, obs.shape[1], -1, -1, -1)
+            pred_still = model(frozen_obs, state)[:, 0].argmax(dim=1)
+            for tgt, prd in zip(target[:, 0].cpu(), pred_still.cpu()):
+                still[tgt, prd] += 1
+    accuracy, macro_recall, recalls = _recall_summary(confusion)
+    metrics = {
         'val_loss': loss_sum / max(n, 1),
-        'accuracy': (confusion.diag().sum() / confusion.sum().clamp(min=1)).item(),
-        'macro_recall': recalls[present].mean().item(),
-        'per_class_recall': recalls.tolist(),
+        'accuracy': accuracy,
+        'macro_recall': macro_recall,
+        'per_class_recall': recalls,
         'confusion': confusion.tolist(),
     }
+    if has_history:
+        accuracy, macro_recall, _ = _recall_summary(still)
+        metrics.update(accuracy_still_history=accuracy, macro_recall_still_history=macro_recall)
+    return metrics
 
 
 def benchmark_latency(model, device, image_size, use_state, state_dim, iters=50):
-    """Milliseconds per single-frame forward pass -- must fit in the 50 ms
-    control period with room to spare."""
+    """Milliseconds per forward pass -- must fit in the 50 ms control period
+    with room to spare. With history this encodes every frame of the stack, an
+    upper bound: flight encodes only the new frame and reuses the rest."""
     model.eval()
-    x = torch.zeros(1, 3, *image_size, device=device)
+    x = torch.zeros(1, model.history, 3, *image_size, device=device)
     s = torch.zeros(1, state_dim, device=device) if use_state else None
     with torch.no_grad():
         for _ in range(5):
@@ -246,7 +322,7 @@ def main():
     p.add_argument('--epochs', type=int, default=30)
     p.add_argument('--batch-size', type=int, default=64)
     p.add_argument('--chunk', type=int, default=5)
-    p.add_argument('--backbone', default='resnet18', choices=['resnet18', 'resnet34', 'resnet50'])
+    p.add_argument('--backbone', default='resnet18', choices=['resnet18', 'resnet34', 'resnet50', 'dinov2_vits14'])
     p.add_argument('--pool', default='avg', choices=['avg', 'spatial_softmax'])
     p.add_argument('--state-input', default='none', choices=sorted(STATE_SUBSETS),
                    help="what the policy sees besides the image ('vel' = body velocities)")
@@ -268,8 +344,23 @@ def main():
     p.add_argument('--frozen-encoder', default='none', choices=['none'] + sorted(ENCODERS),
                    help="train only a head on precomputed frozen-encoder features "
                         "(seconds/epoch; mirror aug survives, jitter/affine don't)")
+    p.add_argument('--history', type=int, default=1,
+                   help="frames the policy sees per step, counting the current one")
+    p.add_argument('--history-dt', type=float, default=0.3,
+                   help="seconds between the frames of the history")
+    p.add_argument('--history-dropout', type=float, default=0.25,
+                   help="fraction of training samples whose history is blanked to copies "
+                        "of the current frame (against copying the previous command)")
+    p.add_argument('--aug', default='standard', choices=['standard', 'strong'],
+                   help="training augmentation; 'strong' adds hue/lighting/blur/occlusion")
+    p.add_argument('--val-trials', default='',
+                   help="comma-separated fixed validation trials (overrides the seeded split)")
     p.add_argument('--limit-batches', type=int, default=0, help="debug: cap batches per epoch")
     args = p.parse_args()
+    if args.history < 1:
+        p.error("--history counts the current frame, so it must be >= 1")
+    if args.history > 1 and args.frozen_encoder != 'none':
+        p.error("--history is only implemented for the fine-tuned path (no --frozen-encoder)")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -303,7 +394,8 @@ def main():
             return build_policy(train_ds.get_stats(), chunk=args.chunk,
                                 backbone=args.backbone, pool=args.pool,
                                 state_dim=state_dim, pretrained=pretrained,
-                                hidden=args.hidden, dropout=args.dropout)
+                                hidden=args.hidden, dropout=args.dropout,
+                                history=args.history)
         model = new_model(pretrained=True).to(device)
         optimizer_groups = model.param_groups(args.backbone_lr, args.head_lr,
                                               args.weight_decay)
@@ -356,9 +448,11 @@ def main():
         metrics.update(epoch=epoch, train_loss=loss_sum / max(seen, 1),
                        seconds=round(time.time() - t0, 1))
         history.append(metrics)
+        still = (f"  still-history macroR {metrics['macro_recall_still_history']:.3f}"
+                 if 'macro_recall_still_history' in metrics else "")
         print(f"epoch {epoch:3d}/{args.epochs}  train {metrics['train_loss']:.4f}  "
               f"val {metrics['val_loss']:.4f}  acc {metrics['accuracy']:.3f}  "
-              f"macroR {metrics['macro_recall']:.3f}  ({metrics['seconds']}s)")
+              f"macroR {metrics['macro_recall']:.3f}{still}  ({metrics['seconds']}s)")
 
         if metrics['macro_recall'] > best['macro_recall']:
             best = metrics
@@ -368,6 +462,8 @@ def main():
                 'stats': stats,
                 'chunk': args.chunk,
                 'state_input': args.state_input,
+                # how flight must assemble the observation (policy.FrameHistory)
+                'history': {'frames': args.history, 'dt': args.history_dt},
                 'policy_type': 'frozen' if frozen else 'finetuned',
                 'metrics': metrics,
                 'args': vars(args),
@@ -384,6 +480,11 @@ def main():
     actions = [tuple(a) for a in stats['action_set']]
     print(f"Best epoch {best.get('epoch')}: macro recall {best['macro_recall']:.3f}, "
           f"accuracy {best.get('accuracy', float('nan')):.3f}")
+    if 'macro_recall_still_history' in best:
+        print(f"  with the history frozen to the current frame: macro recall "
+              f"{best['macro_recall_still_history']:.3f}, accuracy "
+              f"{best['accuracy_still_history']:.3f} (the part that does not come from "
+              f"reading the pilot's previous command off the motion)")
     if 'per_class_recall' in best:
         print("Per-class recall:")
         for a, r in zip(actions, best['per_class_recall']):

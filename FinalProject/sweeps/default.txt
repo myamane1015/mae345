@@ -1,0 +1,30 @@
+# One training run per line:  <name>  <train_policy.py flags>
+# Blank lines and lines starting with # are skipped. Every run is vision-only
+# unless it says otherwise; the leaderboard ranks vision-only runs separately.
+#
+# Seeds of the current flight recipe: how much of any gain below is noise.
+r18_s0
+r18_s1        --seed 1
+r18_s2        --seed 2
+r18_s3        --seed 3
+r18_s4        --seed 4
+# Regularization: validation loss rises after ~epoch 10, so fight overfitting.
+r18_do03      --dropout 0.3
+r18_do05      --dropout 0.5
+r18_wd1e3     --weight-decay 1e-3
+r18_ls01      --label-smoothing 0.1
+r18_blr1e5    --backbone-lr 1e-5
+r18_e20       --epochs 20
+# Keep where the pole is in the frame (average pooling throws that away).
+r18_ssm       --pool spatial_softmax
+r18_ssm_do03  --pool spatial_softmax --dropout 0.3
+# Action chunk length.
+r18_c3        --chunk 3
+r18_c8        --chunk 8
+# Frame history (vision-only; the earlier frames show a pole just passed).
+r18_h2        --history 2 --history-dt 0.3
+r18_h3        --history 3 --history-dt 0.3
+r18_h3_do03   --history 3 --history-dt 0.3 --dropout 0.3
+# Other backbones.
+r34           --backbone resnet34
+dinov2s_ft    --backbone dinov2_vits14 --backbone-lr 1e-5

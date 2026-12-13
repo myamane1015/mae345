@@ -23,3 +23,6 @@ FinalProject/train_run.log
 FinalProject/results/*
 !FinalProject/results/policy_ft_resnet18.pt
 !FinalProject/results/policy_ft_resnet18.history.json
+
+# Excluded demo data (kept locally, never committed)
+FinalProject/il_dataset_excluded/

@@ -55,8 +55,24 @@ MIRROR_STATE = np.array([1, -1, 1, 1, -1, 1, -1, 1, -1], dtype=np.float32)  # y,
 MIRROR_ACTION = np.array([1, -1, 1, -1], dtype=np.float32)                  # vy, yaw_rate
 
 
-def _image_transform(image_size, augment=False):
+def _image_transform(image_size, augment=False, aug='standard'):
     tf = [transforms.ToPILImage(), transforms.Resize(image_size)]
+    if augment and aug == 'strong':
+        # Aimed at demo day's two off-nominal flights and the analog video link:
+        #  * lighting change    -> wider brightness/contrast jitter
+        #  * recolored poles    -> full hue rotation and some grayscale, so the
+        #                          policy keys on shape and position, not on color
+        #  * receiver noise     -> blur (out-of-focus / smeared analog frames)
+        # Geometry stays mild and left-right symmetric (mirroring is handled,
+        # with the labels, by the dataset).
+        tf.append(transforms.RandomAffine(degrees=4, translate=(0.06, 0.10), scale=(0.92, 1.10)))
+        tf.append(transforms.ColorJitter(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.5))
+        tf.append(transforms.RandomGrayscale(p=0.15))
+        tf.append(transforms.RandomApply([transforms.GaussianBlur(5, sigma=(0.1, 1.5))], p=0.3))
+        tf += [transforms.ToTensor(), transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+               # occlusion: a random patch blanked, so no single cue carries the decision
+               transforms.RandomErasing(p=0.3, scale=(0.02, 0.12), ratio=(0.3, 3.3))]
+        return transforms.Compose(tf)
     if augment:
         # Small shifts / zoom / roll: the camera's mounting angle differs between
         # sessions (measured: ~10-30 px of tilt and a little roll), and this also
@@ -139,6 +155,7 @@ class CrazyflieILDataset(Dataset):
         stats: Optional[Dict] = None,
         action_set: Optional[List[List[float]]] = None,
         verbose: bool = True,
+        aug: str = 'standard',
     ):
         """
         Args:
@@ -192,7 +209,7 @@ class CrazyflieILDataset(Dataset):
                 raise ValueError(f"trial {self.trials[t]['trial_number']}: action {a} is not in the "
                                  f"training action set {self.action_set}")
 
-        self.transform = _image_transform(self.image_size, augment)
+        self.transform = _image_transform(self.image_size, augment, aug)
 
         if verbose:
             print(f"Dataset: {len(self.trials)} trials {[t['trial_number'] for t in self.trials]}, "
