@@ -26,3 +26,8 @@ FinalProject/results/*
 
 # Excluded demo data (kept locally, never committed)
 FinalProject/il_dataset_excluded/
+
+# Flight checkpoints (large binaries, kept local)
+FinalProject/checkpoints/*.pt
+# ...except the finalized flight model, documented in FinalProject/MODELS.md
+!FinalProject/checkpoints/r18_aug_s2.pt
