@@ -18,7 +18,7 @@ REMOTE=neuronic
 REMOTE_DIR=mae345_il/FinalProject
 PY="${PY:-/opt/homebrew/Caskroom/miniforge/base/envs/mae345-il/bin/python}"
 CODE=(policy.py train_policy.py dataloader.py obs_cache.py feat_cache.py defm_encoder.py
-      evaluate_policy.py sweep.py sweep.slurm train_il.slurm)
+      evaluate_policy.py recolor_eval.py sweep.py sweep.slurm train_il.slurm)
 
 die() { echo "il.sh: $*" >&2; exit 1; }
 remote() { ssh -o BatchMode=yes "$REMOTE" "cd $REMOTE_DIR && $*"; }

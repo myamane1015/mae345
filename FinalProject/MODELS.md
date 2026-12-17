@@ -4,6 +4,46 @@ Which checkpoint is the one to fly, where it came from, and how it did. Add a
 new entry at the top whenever the flight model changes; never edit a
 checkpoint file in place.
 
+## Color-robust candidate: `checkpoints/r18_polerecolor_s0.pt` (trained 2026-12-17, not flown yet)
+
+```
+python fly_policy.py --model checkpoints/r18_polerecolor_s0.pt
+```
+
+For courses whose poles are not blue or red. Same model and recipe as the
+current flight checkpoint, plus pole recoloring: in half of the training
+samples the poles, and only the poles, get a random new color.
+
+| | |
+| --- | --- |
+| SHA-256 | `cd6f263d2f877b7c4fa529a23dc26a32bd5ec1586bb646e4d1367c766b39c988` |
+| Model | ResNet-18 (ImageNet init, fine-tuned), camera only, action chunk 5, single frame |
+| Data | 122 demos (`il_dataset/`: trials 1-131 minus 3 backward and 6 paused-heavy ones) |
+| Pole masks | `polemask/`: Grounding DINO boxes -> SAM 2.1 masks, all 45,052 cached frames (SAM 3 is gated) |
+| Validation | the same fixed 14 flights, scored as recorded and with every pole recolored |
+| Recipe | sweep `sweeps/recolor.txt`, run `rc05_s0`: `--aug strong --pole-recolor 0.5 --seed 0`, 30 epochs, best epoch 14 |
+| Offline | macro recall 0.511 as recorded, 0.511 with recolored poles, accuracy 0.701 |
+| Flights | none yet |
+
+Macro recall on the 14 validation flights (`recolor_eval.py` scores any checkpoint this way):
+
+| model | as recorded | poles recolored |
+| --- | --- | --- |
+| `r18_polerecolor_s0.pt` (this one) | 0.511 | 0.511 |
+| `r18_aug_s2.pt` (current flight model) | 0.527 | 0.500 |
+| recolor 0.5, mean of 3 seeds | 0.494 | 0.485 |
+| no recoloring, same 122 demos, mean of 3 seeds | 0.500 | 0.452 |
+| 97 demos, standard augmentation (`r18_s2`) | 0.513 | 0.438 |
+
+What this shows: recoloring removes most of the drop on recolored poles (0.048
+-> 0.009 averaged over seeds) and costs nothing on the original colors. The
+differences between single checkpoints are inside seed noise (about 0.05), so
+this is a candidate until it has flown: fly it back to back with the current
+model and compare with `./il.sh flights`.
+
+To retrain: build masks with `polemask/` (16 GPU shards, then merge), then
+`./il.sh train <tag> sweeps/recolor.txt`.
+
 ## Current: `checkpoints/r18_aug_s2.pt` (finalized 2026-12-12)
 
 ```

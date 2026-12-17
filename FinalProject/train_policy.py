@@ -70,13 +70,23 @@ class ChunkedILDataset(CrazyflieILDataset):
 
     def __init__(self, *args, chunk: int = 5, cache=None, state_subset=None,
                  history: int = 1, history_dt: float = 0.0, history_dropout: float = 0.0,
-                 **kwargs):
+                 pole_masks=None, pole_recolor: float = 0.0, recolor_all: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.chunk = chunk
         self.cache = cache
         self.history = history
         self.history_dt = history_dt
         self.history_dropout = history_dropout
+        # Pole recoloring (training only): with probability `pole_recolor` the
+        # poles of a sample, and only the poles, get a random new color, so
+        # the policy has to find them by shape and place, not by blue/red.
+        self.pole_masks = pole_masks
+        self.pole_recolor = pole_recolor if (pole_masks is not None and self.augment) else 0.0
+        # Validation on unseen pole colors: `recolor_all` recolors the poles of
+        # EVERY sample, with a draw fixed by the sample index so every model
+        # and every epoch is scored on the identical recolored frames.
+        self.recolor_all = recolor_all and pole_masks is not None
+        self._rng = None
         self.times = [np.array([e['timestamp'] for e in trial['data_log']], dtype=np.float64)
                       for trial in self.trials]
         self.state_subset_idx = ([STATE_KEYS.index(k) for k in state_subset]
@@ -124,7 +134,21 @@ class ChunkedILDataset(CrazyflieILDataset):
         trial = self.trials[t]
         entry = trial['data_log'][i]
 
-        images = [self._image(trial, j) for j in self._frames(t, i)]
+        frames = self._frames(t, i)
+        images = [self._image(trial, j) for j in frames]
+        rng = None
+        if self.recolor_all:
+            rng = np.random.default_rng(idx)
+        elif self.pole_recolor and torch.rand(()).item() < self.pole_recolor:
+            if self._rng is None:      # per worker, seeded from torch's per-worker seed
+                self._rng = np.random.default_rng(int(torch.randint(0, 2**31 - 1, ()).item()))
+            rng = self._rng
+        if rng is not None:
+            params = None
+            for k, j in enumerate(frames):
+                mask = self.pole_masks.get(trial['trial_number'], j)
+                if mask is not None:
+                    images[k], params = obs_cache.recolor_poles(images[k], mask, rng, params)
 
         state = np.array([entry['state'][k] for k in STATE_KEYS], dtype=np.float32)
         last = trial['end'] - 1
@@ -216,7 +240,15 @@ def make_datasets(args):
         common['features'] = features
     else:
         common.update(cache=cache, history=args.history, history_dt=args.history_dt,
-                      history_dropout=args.history_dropout)
+                      history_dropout=args.history_dropout, pole_recolor=args.pole_recolor)
+        # Masks are loaded whenever they exist, not only when training recolors:
+        # a plain run is still scored on recolored poles, which is the baseline
+        # the recoloring runs have to beat.
+        try:
+            common['pole_masks'] = obs_cache.load_pole_masks(args.data_dir, crop_top, IMAGE_SIZE)
+        except FileNotFoundError:
+            if args.pole_recolor > 0:
+                raise
     cls = FrozenChunkedDataset if frozen else ChunkedILDataset
     # Action set over ALL trials so no split lacks a class (mirrors create_dataloaders).
     all_actions = np.concatenate([
@@ -229,7 +261,11 @@ def make_datasets(args):
                    action_set=action_set, **common)
     val_ds = cls(trial_numbers=val_trials, augment=False,
                  stats=train_ds.get_stats(), **common)
-    return train_ds, val_ds
+    recolored_ds = None
+    if common.get('pole_masks') is not None:
+        recolored_ds = cls(trial_numbers=val_trials, augment=False, recolor_all=True,
+                           stats=train_ds.get_stats(), **common)
+    return train_ds, val_ds, recolored_ds
 
 
 def class_weights(dataset) -> torch.Tensor:
@@ -353,6 +389,8 @@ def main():
                         "of the current frame (against copying the previous command)")
     p.add_argument('--aug', default='standard', choices=['standard', 'strong'],
                    help="training augmentation; 'strong' adds hue/lighting/blur/occlusion")
+    p.add_argument('--pole-recolor', type=float, default=0.0,
+                   help="fraction of training samples whose poles (polemask/ masks) are recolored")
     p.add_argument('--val-trials', default='',
                    help="comma-separated fixed validation trials (overrides the seeded split)")
     p.add_argument('--limit-batches', type=int, default=0, help="debug: cap batches per epoch")
@@ -368,7 +406,7 @@ def main():
               else 'mps' if torch.backends.mps.is_available() else 'cpu')
     print(f"Device: {device}")
 
-    train_ds, val_ds = make_datasets(args)
+    train_ds, val_ds, recolored_ds = make_datasets(args)
     use_state = args.state_input != 'none'
     state_dim = len(STATE_SUBSETS[args.state_input])
 
@@ -377,6 +415,8 @@ def main():
                      pin_memory=device == 'cuda')
     train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, **loader_kw)
     val_loader = DataLoader(val_ds, shuffle=False, **loader_kw)
+    recolored_loader = (DataLoader(recolored_ds, shuffle=False, **loader_kw)
+                        if recolored_ds is not None else None)
 
     frozen = args.frozen_encoder != 'none'
     if frozen:
@@ -445,9 +485,20 @@ def main():
         eval_model = new_model().to(device)
         eval_model.load_state_dict(ema.state_dict(model))
         metrics = evaluate(eval_model, val_loader, device, len(stats['action_set']), use_state)
+        if recolored_loader is not None:
+            # The same validation flights with every pole given a color the
+            # pilots never flew: how much of the score survives is how little
+            # the policy leans on the poles being blue and red.
+            rc = evaluate(eval_model, recolored_loader, device, len(stats['action_set']), use_state)
+            metrics.update(macro_recall_recolored=rc['macro_recall'],
+                           accuracy_recolored=rc['accuracy'],
+                           per_class_recall_recolored=rc['per_class_recall'])
         metrics.update(epoch=epoch, train_loss=loss_sum / max(seen, 1),
                        seconds=round(time.time() - t0, 1))
         history.append(metrics)
+        if 'macro_recall_recolored' in metrics:
+            print(f"    recolored poles: macroR {metrics['macro_recall_recolored']:.3f}  "
+                  f"acc {metrics['accuracy_recolored']:.3f}")
         still = (f"  still-history macroR {metrics['macro_recall_still_history']:.3f}"
                  if 'macro_recall_still_history' in metrics else "")
         print(f"epoch {epoch:3d}/{args.epochs}  train {metrics['train_loss']:.4f}  "
@@ -480,6 +531,9 @@ def main():
     actions = [tuple(a) for a in stats['action_set']]
     print(f"Best epoch {best.get('epoch')}: macro recall {best['macro_recall']:.3f}, "
           f"accuracy {best.get('accuracy', float('nan')):.3f}")
+    if 'macro_recall_recolored' in best:
+        print(f"  on recolored poles: macro recall {best['macro_recall_recolored']:.3f}, "
+              f"accuracy {best['accuracy_recolored']:.3f}")
     if 'macro_recall_still_history' in best:
         print(f"  with the history frozen to the current frame: macro recall "
               f"{best['macro_recall_still_history']:.3f}, accuracy "

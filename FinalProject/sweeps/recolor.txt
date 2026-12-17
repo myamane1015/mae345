@@ -1,0 +1,18 @@
+# Pole recoloring on the 122 demos. Every run is also scored on the same 14
+# validation flights with every pole recolored ("recolored poles" column).
+#
+# Baseline: the flight recipe (strong augmentation, no pole recoloring). The
+# r18_s* prefix makes these the seed-spread reference in the leaderboard.
+r18_s0 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --seed 0
+r18_s1 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --seed 1
+r18_s2 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --seed 2
+# Recolor the poles (and only the poles) in this fraction of training samples.
+rc03_s0 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.3 --seed 0
+rc03_s1 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.3 --seed 1
+rc03_s2 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.3 --seed 2
+rc05_s0 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.5 --seed 0
+rc05_s1 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.5 --seed 1
+rc05_s2 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.5 --seed 2
+rc08_s0 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.8 --seed 0
+rc08_s1 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.8 --seed 1
+rc08_s2 --val-trials 4,27,29,30,32,37,41,43,44,48,52,56,60,66 --aug strong --pole-recolor 0.8 --seed 2

@@ -105,6 +105,7 @@ def _load(pt: Path):
         'macro_recall': m['macro_recall'],
         'accuracy': m['accuracy'],
         'still': m.get('macro_recall_still_history'),
+        'recolored': m.get('macro_recall_recolored'),
         'best_epoch': m['epoch'],
         'epochs': len(hist),
         'vision_only': ck.get('state_input', 'none') == 'none',
@@ -130,13 +131,14 @@ def collect(args):
         lines += [f"Plain-recipe seeds (r18_s*): {min(seeds):.3f} - {max(seeds):.3f}; "
                   f"seed spread {noise:.3f}. A variant needs more than {bar:.3f} + "
                   f"{noise:.3f} = {bar + noise:.3f} to be clearly better than the recipe.", ""]
-    lines += ["| rank | run | macro recall | accuracy | still-history | best epoch | "
+    lines += ["| rank | run | macro recall | recolored poles | accuracy | still-history | best epoch | "
               "val loss rise after min | inputs |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for k, r in enumerate(rows, 1):
         still = f"{r['still']:.3f}" if r['still'] is not None else ''
         rise = f"+{r['final_val_loss_rise']:.3f}" if r['final_val_loss_rise'] is not None else ''
-        lines.append(f"| {k} | {r['name']} | {r['macro_recall']:.3f} | {r['accuracy']:.3f} | "
+        rec = f"{r['recolored']:.3f}" if r['recolored'] is not None else ''
+        lines.append(f"| {k} | {r['name']} | {r['macro_recall']:.3f} | {rec} | {r['accuracy']:.3f} | "
                      f"{still} | {r['best_epoch']}/{r['epochs']} | {rise} | "
                      f"{'camera' if r['vision_only'] else 'camera + state'} |")
 

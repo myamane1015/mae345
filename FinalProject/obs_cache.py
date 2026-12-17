@@ -52,6 +52,73 @@ class ObsCache:
         return len(self.index)
 
 
+class PoleMasks:
+    """Per-frame pole masks, row-aligned with the image cache (built by
+    polemask/: Grounding DINO + SAM 2.1). Stored bit-packed: [N, H, W/8] uint8."""
+
+    def __init__(self, root: Path, index: Dict[str, int], image_size: Tuple[int, int]):
+        self.root, self.index, self.image_size = Path(root), index, tuple(image_size)
+        self._array = None
+
+    @property
+    def array(self) -> np.ndarray:
+        if self._array is None:
+            self._array = np.load(self.root / 'masks_packed.npy', mmap_mode='r')
+        return self._array
+
+    def get(self, trial_number: int, frame_index: int) -> Optional[np.ndarray]:
+        """Boolean [H, W] mask (True = pole pixel), or None if this frame has none stored."""
+        row = self.index.get(f"{trial_number}/{frame_index}")
+        if row is None or row >= len(self.array):
+            return None
+        return np.unpackbits(np.asarray(self.array[row]), axis=1)[:, :self.image_size[1]].astype(bool)
+
+
+def load_pole_masks(data_dir, crop_top: int, image_size: Tuple[int, int]) -> PoleMasks:
+    cache = cache_dir(data_dir, crop_top, image_size)
+    root = cache.with_name(cache.name + '_polemask')
+    if not (root / 'masks_packed.npy').exists():
+        raise FileNotFoundError(f"no pole masks at {root}; build them with polemask/ first")
+    return PoleMasks(root, json.load(open(cache / 'index.json')), image_size)
+
+
+def recolor_poles(image: np.ndarray, mask: np.ndarray, rng: np.random.Generator,
+                  params: Optional[dict] = None):
+    """Give the poles in an RGB uint8 image a different color; everything
+    outside `mask` is untouched. Returns (image, params) so the same recoloring
+    can be replayed on the other frames of a history stack.
+
+    Three kinds of change, because the unseen poles could be any of them:
+      rotate - shift every pole's hue by one random angle (poles keep differing
+               from each other: red/blue becomes e.g. green/yellow)
+      paint  - all poles one random hue (a course of single-colored poles)
+      gray   - no color at all: white, gray or black poles
+    Shading is kept (only hue/saturation change, brightness is scaled), so the
+    pole still looks like the same lit cylinder, just in another color."""
+    if params is None:
+        kind = rng.choice(['rotate', 'paint', 'gray'], p=[0.45, 0.35, 0.20])
+        params = {'kind': str(kind), 'hue': int(rng.integers(0, 180)),
+                  'sat': float(rng.uniform(0.6, 1.3)), 'val': float(rng.uniform(0.6, 1.25))}
+    if not mask.any():
+        return image, params
+    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV).astype(np.float32)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    if params['kind'] == 'rotate':
+        h[mask] = (h[mask] + params['hue']) % 180
+        s[mask] = np.clip(s[mask] * params['sat'], 0, 255)
+    elif params['kind'] == 'paint':
+        h[mask] = params['hue']
+        s[mask] = np.clip(np.maximum(s[mask], 90) * params['sat'], 0, 255)
+    else:
+        s[mask] = s[mask] * 0.08
+    v[mask] = np.clip(v[mask] * params['val'], 0, 255)
+    # Copy back only the masked pixels: the HSV round trip is lossy, and
+    # nothing outside the poles may change.
+    out = image.copy()
+    out[mask] = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)[mask]
+    return out, params
+
+
 def _frame_paths(data_dir: Path) -> list:
     """[(trial_number, frame_index, image path, crop recorded with)] for every frame."""
     out = []
